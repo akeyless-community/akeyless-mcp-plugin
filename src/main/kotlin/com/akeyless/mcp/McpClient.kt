@@ -109,7 +109,7 @@ class McpClient {
                 }
             }
             
-            logger.info("Starting MCP server: ${commandParts.joinToString(" ")}")
+            logger.info("Starting MCP server: ${sanitizeCommandForLog(commandParts)}")
             
             val processBuilder = ProcessBuilder(commandParts)
             
@@ -164,7 +164,7 @@ class McpClient {
             // The reader will skip non-JSON-RPC output (like credential dumps).
             logger.info("Waiting for initialization response (timeout: 120 seconds, SAML auth may require browser login)...")
             val initResponse = readResponseWithTimeout(120_000)
-            logger.info("Init response: ${initResponse?.let { gson.toJson(it) } ?: "null"}")
+            logger.info("Init response received: hasResult=${initResponse?.has("result") == true}, hasError=${initResponse?.has("error") == true}")
             
             if (initResponse != null && initResponse.has("result")) {
                 logger.info("MCP server initialized successfully")
@@ -342,7 +342,10 @@ class McpClient {
         val writer = BufferedWriter(OutputStreamWriter(outputStream))
         
         val requestStr = gson.toJson(request)
-        logger.info("Sending MCP request: $requestStr")
+        val method = request.get("method")?.asString ?: "unknown"
+        val reqId = request.get("id")?.asString ?: "notification"
+        val toolName = request.getAsJsonObject("params")?.get("name")?.asString
+        logger.info("Sending MCP request: method=$method, id=$reqId${if (toolName != null) ", tool=$toolName" else ""}")
         
         // Akeyless MCP server accepts raw JSON (tested manually)
         // But we'll try both formats - first raw JSON, fallback to Content-Length if needed
@@ -350,7 +353,7 @@ class McpClient {
         writer.write(requestStr)
         writer.newLine() // Add newline to signal end of message
         writer.flush()
-        logger.info("Request sent (raw JSON format)")
+        logger.debug("Request sent (${requestStr.length} chars)")
     }
     
     private var stdinReader: BufferedReader? = null
@@ -401,9 +404,9 @@ class McpClient {
                 val trimmed = line.trim()
                 if (trimmed.isEmpty()) continue
                 
-                // Skip non-JSON lines
+                // Skip non-JSON lines (do not log raw stdout content which may include sensitive output)
                 if (!trimmed.startsWith("{")) {
-                    logger.info("Skipping non-JSON line from MCP stdout: ${trimmed.take(100)}...")
+                    logger.debug("Skipping non-JSON line from MCP stdout (${trimmed.length} chars)")
                     continue
                 }
                 
@@ -411,18 +414,19 @@ class McpClient {
                 val jsonObj = try {
                     JsonParser.parseString(trimmed).asJsonObject
                 } catch (e: Exception) {
-                    logger.info("Skipping unparseable JSON line: ${trimmed.take(100)}...")
+                    logger.debug("Skipping unparseable JSON line from MCP stdout (${trimmed.length} chars)")
                     continue
                 }
                 
                 // Check if it's a JSON-RPC message (has "jsonrpc" field)
                 if (jsonObj.has("jsonrpc")) {
-                    logger.info("Received JSON-RPC message: ${trimmed.take(200)}...")
+                    val respId = jsonObj.get("id")?.asString ?: "none"
+                    logger.info("Received JSON-RPC message: id=$respId, hasResult=${jsonObj.has("result")}, hasError=${jsonObj.has("error")}, length=${trimmed.length}")
                     return jsonObj
                 }
                 
                 // Not a JSON-RPC message (e.g. credential dump) - skip it
-                logger.info("Skipping non-JSON-RPC JSON (keys: ${jsonObj.keySet().take(5)})")
+                logger.debug("Skipping non-JSON-RPC JSON object (${jsonObj.size()} keys)")
             }
             
             logger.error("Timeout: no JSON-RPC response received within ${timeoutMs}ms")
@@ -526,6 +530,31 @@ class McpClient {
             logger.warn("Could not read akeyless profile: ${e.message}")
             return null
         }
+    }
+
+    private fun sanitizeCommandForLog(parts: List<String>): String {
+        val sensitiveFlags = setOf(
+            "--access-key", "--token", "--uid-token", "--password", "--jwt", "-k"
+        )
+        val redacted = mutableListOf<String>()
+        var redactNext = false
+        for (part in parts) {
+            if (redactNext) {
+                redacted.add("[REDACTED]")
+                redactNext = false
+                continue
+            }
+            val eqIdx = part.indexOf('=')
+            if (eqIdx > 0 && part.substring(0, eqIdx) in sensitiveFlags) {
+                redacted.add("${part.substring(0, eqIdx)}=[REDACTED]")
+            } else if (part in sensitiveFlags) {
+                redacted.add(part)
+                redactNext = true
+            } else {
+                redacted.add(part)
+            }
+        }
+        return redacted.joinToString(" ")
     }
 
     private fun getNextRequestId(): Int {
